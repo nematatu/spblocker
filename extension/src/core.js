@@ -14,10 +14,12 @@
     osVersion: '16',
   });
 
-  // Ask the server to send back only the fields we read (a few hundred bytes
-  // instead of the full ~100 KB player response). If YouTube ever rejects the
-  // mask, content.js drops it and retries without.
-  const FIELD_MASK = 'playabilityStatus.status,paidContentOverlay,playerOverlayLayerRenderers';
+  // Ask the server to send back only the fields we read: 37-450 bytes instead
+  // of the full ~170 KB player response (measured on real YouTube, Nov 2026).
+  // If YouTube ever rejects the mask, content.js drops it and retries without.
+  const FIELD_MASK = 'playabilityStatus.status,paidContentOverlay,' +
+    'playerOverlayLayerRenderers.playerOverlayLayerRenderer.featurePlayerOverlayRenderers.featurePlayerOverlayRenderer' +
+    '.content.elementRenderer.compatibilityOptions.paidContentOverlayElementRendererOptions';
 
   const DAY_MS = 864e5;
   const TTL_DAYS_PAID = 90;

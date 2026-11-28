@@ -1,0 +1,104 @@
+// Live test against the real www.youtube.com (not run in CI: YouTube blocks CI IPs).
+//   npm run test:live -- "検索ワード"
+// 1. Opens a search page with the extension, scrolls through it.
+// 2. Clicks a result (in-app navigation) and checks the related-videos sidebar.
+// Every verdict is re-checked independently: a full player response must
+// contain the overlay text 「プロモーションを含みます」 exactly when the video was hidden.
+const { chromium } = require('playwright');
+const C = require('../../extension/src/core.js');
+const { EXT } = require('../helpers/browser.js');
+
+const query = process.argv[2] || 'ガジェット 提供 レビュー';
+const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
+
+(async () => {
+  const ctx = await chromium.launchPersistentContext('', {
+    channel: 'chromium',
+    headless: !process.env.HEADED,
+    locale: 'ja-JP',
+    viewport: { width: 1280, height: 900 },
+    ...(proxy ? { proxy: { server: proxy }, ignoreHTTPSErrors: true } : {}),
+    args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
+  });
+  const page = ctx.pages()[0] || (await ctx.newPage());
+  await page.addInitScript(() => addEventListener('load', () => { window.__loadAt = Date.now(); }));
+
+  // The extension's requests are the ones carrying the field mask.
+  const probes = [];
+  let active = 0, maxActive = 0;
+  page.on('request', async (r) => {
+    if (!r.url().includes('/youtubei/v1/player') || !(await r.allHeaders())['x-goog-fieldmask']) return;
+    const p = { id: JSON.parse(r.postData()).videoId, start: Date.now() };
+    probes.push(p);
+    maxActive = Math.max(maxActive, ++active);
+    r.response()
+      .then(async (res) => { p.status = res?.status(); p.bytes = (await res?.body().catch(() => null))?.length; })
+      .finally(() => { active--; p.end = Date.now(); });
+  });
+
+  async function settle() { // until no probe started or finished for 3 s
+    let last = -1, since = Date.now();
+    while (Date.now() - since < 3000) {
+      const sig = probes.length * 1000 + probes.filter((p) => p.end).length;
+      if (sig !== last) { last = sig; since = Date.now(); }
+      await page.waitForTimeout(250);
+    }
+  }
+
+  async function verify(scope, label) {
+    const items = await page.evaluate((sel) => [...document.querySelectorAll(sel)].map((el) => ({
+      id: el.getAttribute('data-spb-vid'),
+      hidden: getComputedStyle(el).display === 'none',
+      title: (el.querySelector('#video-title, h3')?.textContent || '').trim().slice(0, 40),
+    })), `${scope} [data-spb-vid]`);
+    const visitorData = await page.evaluate(() => window.ytcfg?.get('INNERTUBE_CONTEXT')?.client?.visitorData);
+    const judged = new Set(probes.filter((p) => p.status === 200).map((p) => p.id));
+    let agree = 0, disagree = 0, skipped = 0;
+    for (const it of items) {
+      if (!judged.has(it.id) && !it.hidden) { skipped++; continue; }
+      const body = JSON.parse(C.buildPlayerRequest(it.id, { visitorData }, false).init.body);
+      const text = await page.evaluate(async (b) => (await fetch('/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' }, body: b,
+      })).text(), JSON.stringify(body));
+      if (!text.includes('"status":"OK"')) { skipped++; continue; }
+      if (/プロモーションを含みます|Includes paid promotion/.test(text) === it.hidden) agree++;
+      else { disagree++; console.log(`  MISMATCH ${it.id} hidden=${it.hidden} ${it.title}`); }
+    }
+    console.log(`${label}: ${items.length} videos, ${items.filter((i) => i.hidden).length} hidden; ` +
+      `independent check ${agree} agree / ${disagree} disagree / ${skipped} not checked`);
+    for (const i of items.filter((x) => x.hidden)) console.log(`  hidden: ${i.title}`);
+    return disagree;
+  }
+
+  let failures = 0;
+
+  // 1. Search results
+  await page.goto('https://www.youtube.com/results?search_query=' + encodeURIComponent(query), { waitUntil: 'load' });
+  const loadAt = await page.evaluate(() => window.__loadAt);
+  await settle();
+  const firstScreen = probes.length;
+  for (let i = 0; i < 6; i++) { await page.mouse.wheel(0, 800); await page.waitForTimeout(400); }
+  await settle();
+  console.log(`search "${query}": ${firstScreen} checked on first screen, ${probes.length} after scrolling`);
+  failures += await verify('ytd-search', 'search');
+  if (probes[0] && probes[0].start < loadAt) { failures++; console.log('  FAIL: checked before page load'); }
+
+  // 2. Related videos after clicking a result
+  const before = probes.length;
+  await page.mouse.wheel(0, -100000);
+  await page.click('ytd-video-renderer:not([data-spb-paid]) a#thumbnail');
+  await page.waitForSelector('#secondary [data-spb-vid]', { timeout: 20000 }).catch(() => {});
+  await settle();
+  console.log(`watch page: ${probes.length - before} checked`);
+  failures += await verify('#secondary', 'related videos');
+
+  const bytes = probes.filter((p) => p.bytes != null).map((p) => p.bytes);
+  console.log(`requests: ${probes.length}, max ${Math.max(0, ...bytes)} B, total ${bytes.reduce((a, b) => a + b, 0)} B, ` +
+    `max concurrent ${maxActive}, statuses ${JSON.stringify(probes.reduce((a, p) => ((a[p.status ?? 'aborted'] = (a[p.status ?? 'aborted'] || 0) + 1), a), {}))}`);
+  if (maxActive > 2) { failures++; console.log('  FAIL: more than 2 concurrent requests'); }
+  if (!probes.length) { failures++; console.log('  FAIL: no requests at all'); }
+
+  await ctx.close();
+  console.log(failures ? `FAILED (${failures})` : 'PASSED');
+  process.exit(failures ? 1 : 0);
+})();

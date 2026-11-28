@@ -28,6 +28,17 @@ test('classify: current overlay format (playerOverlayLayerRenderers)', () => {
   assert.equal(C.classify(playerResponse('P0000000001', { masked: false })), 'paid');
 });
 
+test('classify: real masked responses captured from YouTube (2026-11)', () => {
+  // vDKyNjO5djM: shows "プロモーションを含みます" on youtube.com
+  const paid = {"playabilityStatus":{"status":"OK"},"playerOverlayLayerRenderers":[{"playerOverlayLayerRenderer":{"featurePlayerOverlayRenderers":[{"featurePlayerOverlayRenderer":{"content":{"elementRenderer":{"compatibilityOptions":{"paidContentOverlayElementRendererOptions":{"durationMs":"10000","showInPip":true}}}}}}]}}]};
+  // YwpUF8Un35U: has an unrelated player overlay, no disclosure
+  const clean = {"playabilityStatus":{"status":"OK"},"playerOverlayLayerRenderers":[{"playerOverlayLayerRenderer":{"featurePlayerOverlayRenderers":[{"featurePlayerOverlayRenderer":{"content":{"elementRenderer":{}}}}]}}]};
+  assert.equal(C.classify(paid), 'paid');
+  assert.equal(C.classify(clean), 'clean');
+  assert.equal(C.classify({"playabilityStatus":{"status":"OK"}}), 'clean');
+  assert.equal(C.classify({"playabilityStatus":{"status":"LOGIN_REQUIRED"}}), 'unknown'); // bot check
+});
+
 test('classify: legacy paidContentOverlay format', () => {
   assert.equal(C.classify(playerResponse('L0000000001')), 'paid');
 });
