@@ -1,0 +1,3 @@
+html[data-spb-on] [data-spb-paid] {
+  display: none !important;
+}
