@@ -1,5 +1,6 @@
 // Live test against the real www.youtube.com (not run in CI: YouTube blocks CI IPs).
 //   npm run test:live -- "検索ワード"
+//   PROFILE=~/.spb-profile HEADED=1 npm run test:live   (signed in: also tests home)
 // 1. Opens a search page with the extension, scrolls through it.
 // 2. Clicks a result (in-app navigation) and checks the related-videos sidebar.
 // Every verdict is re-checked independently: a full player response must
@@ -9,19 +10,28 @@ const C = require('../../extension/src/core.js');
 const { EXT } = require('../helpers/browser.js');
 
 const query = process.argv[2] || 'ガジェット 提供 レビュー';
+const channel = process.env.CHANNEL || '@kajikaji';
+const playVideo = process.env.PLAY_VIDEO || 'dQw4w9WgXcQ'; // a video that reliably plays
+const profile = process.env.PROFILE || ''; // a Chrome profile dir you are signed in to (for home)
 const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
 
 (async () => {
-  const ctx = await chromium.launchPersistentContext('', {
+  const ctx = await chromium.launchPersistentContext(profile, {
     channel: 'chromium',
     headless: !process.env.HEADED,
     locale: 'ja-JP',
     viewport: { width: 1280, height: 900 },
     ...(proxy ? { proxy: { server: proxy }, ignoreHTTPSErrors: true } : {}),
-    args: [`--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
+    args: ['--autoplay-policy=no-user-gesture-required', `--disable-extensions-except=${EXT}`, `--load-extension=${EXT}`],
   });
   const page = ctx.pages()[0] || (await ctx.newPage());
-  await page.addInitScript(() => addEventListener('load', () => { window.__loadAt = Date.now(); }));
+  await page.addInitScript(() => {
+    addEventListener('load', () => { window.__loadAt = Date.now(); });
+    document.addEventListener('yt-navigate-finish', () => { window.__navAt = Date.now(); window.__canplayAt = 0; });
+    document.addEventListener('canplay', (e) => {
+      if (e.target.matches?.('video.html5-main-video') && !window.__canplayAt) window.__canplayAt = Date.now();
+    }, true);
+  });
 
   // The extension's requests are the ones carrying the field mask.
   const probes = [];
@@ -72,6 +82,14 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
 
   let failures = 0;
 
+  if (profile) { // first run: sign in to YouTube in the window that opens (kept in PROFILE)
+    await page.goto('https://www.youtube.com/', { waitUntil: 'load' });
+    if (!(await page.$('#avatar-btn'))) {
+      console.log('Sign in to YouTube in the browser window (waiting up to 5 min)...');
+      await page.waitForSelector('#avatar-btn', { timeout: 300000 });
+    }
+  }
+
   // 1. Search results
   await page.goto('https://www.youtube.com/results?search_query=' + encodeURIComponent(query), { waitUntil: 'load' });
   const loadAt = await page.evaluate(() => window.__loadAt);
@@ -91,6 +109,36 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
   await settle();
   console.log(`watch page: ${probes.length - before} checked`);
   failures += await verify('#secondary', 'related videos');
+
+  // 3. While a video starts playing, the extension must stay silent.
+  await page.goto('https://www.youtube.com/results?search_query=' + playVideo, { waitUntil: 'load' });
+  await settle();
+  await page.click(`ytd-video-renderer a#thumbnail[href*="${playVideo}"]`);
+  const played = await page.waitForFunction(() => window.__canplayAt && document.querySelector('video.html5-main-video').currentTime > 0.5,
+    null, { timeout: 20000 }).then(() => true, () => false);
+  await settle();
+  const { navAt, canplayAt } = await page.evaluate(() => ({ navAt: window.__navAt, canplayAt: window.__canplayAt }));
+  const watchProbes = probes.filter((p) => p.start >= navAt);
+  const early = watchProbes.filter((p) => p.start < canplayAt).length;
+  if (!played) { failures++; console.log(`playback: FAIL video ${playVideo} did not play`); }
+  else {
+    console.log(`playback: video playable ${canplayAt - navAt} ms after navigation; ${watchProbes.length} checks, ` +
+      `first ${watchProbes[0] ? watchProbes[0].start - canplayAt + ' ms after it' : '-'}, ${early} before it`);
+    if (early) { failures++; console.log('  FAIL: checked while the video was loading'); }
+  }
+
+  // 4. Channel videos tab (same grid as home)
+  await page.goto(`https://www.youtube.com/${channel}/videos`, { waitUntil: 'load' });
+  await settle();
+  failures += await verify('ytd-browse:not([hidden])', `channel ${channel}`);
+
+  // 5. Home. Recommendations only exist when signed in (PROFILE=...).
+  await page.goto('https://www.youtube.com/', { waitUntil: 'load' });
+  await page.waitForTimeout(3000);
+  await settle();
+  const homeItems = await page.evaluate(() => document.querySelectorAll('ytd-browse:not([hidden]) ytd-rich-item-renderer').length);
+  if (homeItems) failures += await verify('ytd-browse:not([hidden])', 'home');
+  else { failures++; console.log('home: NOT TESTED - no recommendations (not signed in; run with PROFILE=<signed-in profile dir>)'); }
 
   const bytes = probes.filter((p) => p.bytes != null).map((p) => p.bytes);
   console.log(`requests: ${probes.length}, max ${Math.max(0, ...bytes)} B, total ${bytes.reduce((a, b) => a + b, 0)} B, ` +
