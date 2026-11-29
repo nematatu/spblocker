@@ -55,6 +55,12 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
     }
   }
 
+  async function scrollThrough() { // like a reader would, then wait for the checks
+    await settle();
+    for (let i = 0; i < 6; i++) { await page.mouse.wheel(0, 800); await page.waitForTimeout(400); }
+    await settle();
+  }
+
   async function verify(scope, label) {
     const items = await page.evaluate((sel) => [...document.querySelectorAll(sel)].map((el) => ({
       id: el.getAttribute('data-spb-vid'),
@@ -95,8 +101,7 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
   const loadAt = await page.evaluate(() => window.__loadAt);
   await settle();
   const firstScreen = probes.length;
-  for (let i = 0; i < 6; i++) { await page.mouse.wheel(0, 800); await page.waitForTimeout(400); }
-  await settle();
+  await scrollThrough();
   console.log(`search "${query}": ${firstScreen} checked on first screen, ${probes.length} after scrolling`);
   failures += await verify('ytd-search', 'search');
   if (probes[0] && probes[0].start < loadAt) { failures++; console.log('  FAIL: checked before page load'); }
@@ -129,13 +134,13 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
 
   // 4. Channel videos tab (same grid as home)
   await page.goto(`https://www.youtube.com/${channel}/videos`, { waitUntil: 'load' });
-  await settle();
+  await scrollThrough();
   failures += await verify('ytd-browse:not([hidden])', `channel ${channel}`);
 
   // 5. Home. Recommendations only exist when signed in (PROFILE=...).
   await page.goto('https://www.youtube.com/', { waitUntil: 'load' });
   await page.waitForTimeout(3000);
-  await settle();
+  await scrollThrough();
   const homeItems = await page.evaluate(() => document.querySelectorAll('ytd-browse:not([hidden]) ytd-rich-item-renderer').length);
   if (homeItems) failures += await verify('ytd-browse:not([hidden])', 'home');
   else { failures++; console.log('home: NOT TESTED - no recommendations (not signed in; run with PROFILE=<signed-in profile dir>)'); }
