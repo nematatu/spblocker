@@ -33,18 +33,25 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
     }, true);
   });
 
-  // The extension's requests are the ones carrying the field mask.
+  // The extension's requests are the ones carrying the field mask (seen via CDP,
+  // which, unlike page events, never misses a request).
   const probes = [];
+  const byReq = new Map();
   let active = 0, maxActive = 0;
-  page.on('request', async (r) => {
-    if (!r.url().includes('/youtubei/v1/player') || !(await r.allHeaders())['x-goog-fieldmask']) return;
-    const p = { id: JSON.parse(r.postData()).videoId, start: Date.now() };
+  const cdp = await ctx.newCDPSession(page);
+  await cdp.send('Network.enable');
+  cdp.on('Network.requestWillBeSent', (e) => {
+    if (!e.request.url.includes('/youtubei/v1/player') || !e.request.headers['X-Goog-FieldMask']) return;
+    const p = { id: JSON.parse(e.request.postData || '{}').videoId, start: Date.now(), bytes: 0 };
     probes.push(p);
+    byReq.set(e.requestId, p);
     maxActive = Math.max(maxActive, ++active);
-    r.response()
-      .then(async (res) => { p.status = res?.status(); p.bytes = (await res?.body().catch(() => null))?.length; })
-      .finally(() => { active--; p.end = Date.now(); });
   });
+  cdp.on('Network.responseReceived', (e) => { const p = byReq.get(e.requestId); if (p) p.status = e.response.status; });
+  cdp.on('Network.dataReceived', (e) => { const p = byReq.get(e.requestId); if (p) p.bytes += e.dataLength; });
+  const done = (e) => { const p = byReq.get(e.requestId); if (p && !p.end) { p.end = Date.now(); active--; } };
+  cdp.on('Network.loadingFinished', done);
+  cdp.on('Network.loadingFailed', done);
 
   async function settle() { // until no probe started or finished for 3 s
     let last = -1, since = Date.now();
@@ -69,20 +76,23 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
     })), `${scope} [data-spb-vid]`);
     const visitorData = await page.evaluate(() => window.ytcfg?.get('INNERTUBE_CONTEXT')?.client?.visitorData);
     const judged = new Set(probes.filter((p) => p.status === 200).map((p) => p.id));
-    let agree = 0, disagree = 0, skipped = 0;
+    let agree = 0, disagree = 0, notReached = 0, unverifiable = 0;
     for (const it of items) {
-      if (!judged.has(it.id) && !it.hidden) { skipped++; continue; }
+      if (!judged.has(it.id) && !it.hidden) { notReached++; continue; } // never came near the screen
       const body = JSON.parse(C.buildPlayerRequest(it.id, { visitorData }, false).init.body);
       const text = await page.evaluate(async (b) => (await fetch('/youtubei/v1/player?prettyPrint=false', {
         method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' }, body: b,
       })).text(), JSON.stringify(body));
-      if (!text.includes('"status":"OK"')) { skipped++; continue; }
+      if (!text.includes('"status":"OK"')) { unverifiable++; continue; }
       if (/プロモーションを含みます|Includes paid promotion/.test(text) === it.hidden) agree++;
       else { disagree++; console.log(`  MISMATCH ${it.id} hidden=${it.hidden} ${it.title}`); }
     }
     console.log(`${label}: ${items.length} videos, ${items.filter((i) => i.hidden).length} hidden; ` +
-      `independent check ${agree} agree / ${disagree} disagree / ${skipped} not checked`);
+      `independent check ${agree} agree / ${disagree} disagree` +
+      (notReached ? ` / ${notReached} below the scrolled area` : '') +
+      (unverifiable ? ` / ${unverifiable} unverifiable (YouTube refused the check)` : ''));
     for (const i of items.filter((x) => x.hidden)) console.log(`  hidden: ${i.title}`);
+    if (!agree) { console.log(`  FAIL: nothing on ${label} was verified`); return 1; }
     return disagree;
   }
 
@@ -106,11 +116,16 @@ const proxy = process.env.HTTPS_PROXY || process.env.https_proxy;
   failures += await verify('ytd-search', 'search');
   if (probes[0] && probes[0].start < loadAt) { failures++; console.log('  FAIL: checked before page load'); }
 
-  // 2. Related videos after clicking a result
+  // 2. Related videos after clicking a result (retry with another result if
+  //    YouTube does not render the sidebar for that video)
   const before = probes.length;
-  await page.mouse.wheel(0, -100000);
-  await page.click('ytd-video-renderer:not([data-spb-paid]) a#thumbnail');
-  await page.waitForSelector('#secondary [data-spb-vid]', { timeout: 20000 }).catch(() => {});
+  for (let n = 0; n < 3; n++) {
+    await page.goto('https://www.youtube.com/results?search_query=' + encodeURIComponent(query), { waitUntil: 'load' });
+    await settle();
+    await page.locator('ytd-video-renderer:not([data-spb-paid]) a#thumbnail').nth(n).click();
+    if (await page.waitForSelector('#secondary [data-spb-vid]', { timeout: 15000 }).then(() => true, () => false)) break;
+    console.log(`  (sidebar did not load for result ${n + 1}, trying another)`);
+  }
   await settle();
   console.log(`watch page: ${probes.length - before} checked`);
   failures += await verify('#secondary', 'related videos');
