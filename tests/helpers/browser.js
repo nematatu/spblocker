@@ -4,7 +4,8 @@ const crypto = require('node:crypto');
 const { chromium } = require('playwright');
 const { playerResponse } = require('./fixtures.js');
 
-const EXT = path.resolve(__dirname, '../../extension');
+// SPB_EXT: test another copy, e.g. the unpacked store zip.
+const EXT = path.resolve(process.env.SPB_EXT || path.join(__dirname, '../../extension'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Chrome derives an unpacked extension's id from its absolute path.

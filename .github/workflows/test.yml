@@ -14,3 +14,13 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm test
+      # The zip uploaded to the Chrome Web Store, tested as unpacked from the zip.
+      - run: npm run package
+      - run: mkdir -p /tmp/unpacked && unzip -q dist/*.zip -d /tmp/unpacked
+      - run: npm run test:e2e
+        env:
+          SPB_EXT: /tmp/unpacked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chrome-web-store-zip
+          path: dist/*.zip
