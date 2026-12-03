@@ -1,3 +1,7 @@
 html[data-spb-on] [data-spb-paid] {
   display: none !important;
 }
+/* Not judged yet: keep the slot, show nothing. */
+html[data-spb-on] [data-spb-wait] {
+  visibility: hidden !important;
+}

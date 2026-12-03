@@ -3,7 +3,7 @@
 // /youtubei/v1/player endpoint is mocked.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { vid, page: html, T } = require('../helpers/fixtures.js');
+const { vid, page: html, T, homeGrid } = require('../helpers/fixtures.js');
 const { FakeYouTube, launch, waitFor, sleep, extensionId, hiddenIds, shownLinks } = require('../helpers/browser.js');
 
 const P = (n) => vid('P', n); // paid (current format)
@@ -18,9 +18,28 @@ async function setup(t, pageOpts, { viewport, configure } = {}) {
   const ctx = await launch(fake, { viewport });
   t.after(() => ctx.close());
   const page = ctx.pages()[0] || (await ctx.newPage());
-  await page.addInitScript(() => addEventListener('load', () => { window.__loadAt = Date.now(); }));
+  await page.addInitScript(() => {
+    addEventListener('load', () => { window.__loadAt = Date.now(); });
+    // Flash monitor: after every paint, note any paid video (id P…/L…) that
+    // was actually on screen while the extension is on.
+    window.__flash = new Set();
+    const check = () => {
+      if (document.documentElement.hasAttribute('data-spb-on')) {
+        for (const a of document.querySelectorAll('a[href^="/watch?v="]')) {
+          const id = (a.getAttribute('href').match(/v=([\w-]{11})/) || [])[1];
+          if (!id || !/^[PL]/.test(id) || /list=/.test(a.getAttribute('href'))) continue;
+          if (a.getClientRects().length && getComputedStyle(a).visibility !== 'hidden') window.__flash.add(id);
+        }
+      }
+      requestAnimationFrame(() => setTimeout(check, 0));
+    };
+    requestAnimationFrame(() => setTimeout(check, 0));
+  });
   return { fake, ctx, page };
 }
+
+const flashes = (page) => page.evaluate(() => [...window.__flash].sort());
+const waiting = (page) => page.evaluate(() => document.querySelectorAll('[data-spb-wait]').length);
 
 test('hides paid videos in every feed renderer and leaves everything else alone', async (t) => {
   const items = [
@@ -49,17 +68,21 @@ test('hides paid videos in every feed renderer and leaves everything else alone'
   for (const id of [C(1), C(3), C(6)]) assert.ok(shown.some((h) => h.includes(id)), `${id} stays visible`);
   for (const kind of ['/shorts/', 'list=RD', 'googleadservices']) assert.ok(shown.some((h) => h.includes(kind)), `${kind} stays visible`);
 
-  // Request shape: anonymous, field-masked, ANDROID, page language, after page load.
+  assert.deepEqual(await flashes(page), [], 'no paid video was ever painted');
+
+  // Starts as soon as the DOM is ready, not after slow subresources (window load).
   const loadAt = await page.evaluate(() => window.__loadAt);
+  assert.ok(fake.requests[0].t < loadAt, 'first check does not wait for window load');
+
+  // Request shape: anonymous, field-masked, ANDROID, page language.
   for (const r of fake.requests) {
     assert.equal(r.headers.cookie, undefined, 'no cookies are sent');
     assert.ok(r.headers['x-goog-fieldmask'], 'field mask requested');
     assert.equal(r.body.context.client.clientName, 'ANDROID');
     assert.equal(r.body.context.client.hl, 'ja');
     assert.equal(r.body.context.client.visitorData, 'VISITOR123');
-    assert.ok(r.t >= loadAt, 'no probe before the page finished loading');
   }
-  assert.ok(fake.maxActive <= 2, `at most 2 concurrent probes (saw ${fake.maxActive})`);
+  assert.ok(fake.maxActive <= 6, `at most 6 concurrent probes (saw ${fake.maxActive})`);
 });
 
 test('only probes videos on or near the screen', async (t) => {
@@ -78,7 +101,8 @@ test('only probes videos on or near the screen', async (t) => {
   assert.ok(fake.requests.length < 30, `jumping to the bottom skipped the middle (${fake.requests.length} probes)`);
   assert.ok(fake.ids().includes(C(79)), 'last item was probed');
   assert.equal(new Set(fake.ids()).size, fake.requests.length, 'no video probed twice');
-  assert.ok(fake.maxActive <= 2);
+  assert.ok(fake.maxActive <= 6);
+  assert.deepEqual(await flashes(page), [], 'no paid video was ever painted while scrolling');
 });
 
 test('remembers answers: a reload makes zero requests and hides before paint', async (t) => {
@@ -153,6 +177,31 @@ test('re-evaluates items that YouTube recycles for a different video', async (t)
   assert.deepEqual(fake.ids().sort(), [C(1), C(2), P(9)].sort(), 'C1 answered from cache the second time');
 });
 
+test('videos YouTube adds or recycles inside its own animation frame are never painted', async (t) => {
+  // YouTube renders from requestAnimationFrame callbacks; a check deferred to
+  // the next frame would let these be painted once.
+  const { fake, page } = await setup(t, { items: [['search', C(1)], ['search', C(2)], ['search', C(3)]] });
+  await page.goto('https://www.youtube.com/');
+  await waitFor(() => fake.requests.length === 3 && fake.active === 0, { message: 'probes' });
+  await page.evaluate(([html, ids]) => new Promise((done) => {
+    let n = 0;
+    const step = () => {
+      if (n < ids.length) { // recycle one item per frame
+        const a = document.querySelectorAll('ytd-video-renderer a')[n % 3 * 2];
+        a.setAttribute('href', '/watch?v=' + ids[n]);
+        a.parentElement.closest('ytd-video-renderer').querySelector('#video-title').setAttribute('href', '/watch?v=' + ids[n]);
+      } else if (n === ids.length) { // and append new ones
+        document.querySelector('#contents').insertAdjacentHTML('beforeend', html);
+      } else return done();
+      n++;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }), [[T.search(P(20)), T.rich(L(21)), T.lockup(P(22))].join(''), [P(10), P(11), L(12)]]);
+  await waitFor(async () => (await hiddenIds(page)).length === 6 && fake.active === 0, { message: 'all hidden' });
+  assert.deepEqual(await flashes(page), [], 'no paid video was ever painted');
+});
+
 test('handles videos appended later (infinite scroll)', async (t) => {
   const { fake, page } = await setup(t, { items: [['rich', C(1)]] });
   await page.goto('https://www.youtube.com/');
@@ -178,12 +227,12 @@ test('on a watch page, waits for the main video before probing', async (t) => {
   assert.deepEqual(await hiddenIds(page), [P(1), P(3)].sort());
 });
 
-test('watch page: still proceeds if the video never reports ready (4 s cap)', async (t) => {
+test('watch page: still proceeds if the video never reports ready (2 s cap)', async (t) => {
   const { fake, page } = await setup(t, { items: [['compact', P(1)]], video: true });
   await page.goto(`https://www.youtube.com/watch?v=${C(99)}`);
-  await sleep(2500);
+  await sleep(1300);
   assert.equal(fake.requests.length, 0);
-  await waitFor(() => fake.requests.length === 1, { timeout: 4000, message: 'probe after cap' });
+  await waitFor(() => fake.requests.length === 1, { timeout: 2500, message: 'probe after cap' });
 });
 
 test('SPA navigation aborts in-flight probes and resumes on the new page', async (t) => {
@@ -192,10 +241,10 @@ test('SPA navigation aborts in-flight probes and resumes on the new page', async
   const failed = [];
   page.on('requestfailed', (r) => r.url().includes('/youtubei/') && failed.push(r.failure()?.errorText));
   await page.goto('https://www.youtube.com/');
-  await waitFor(() => fake.active === 2, { message: 'two in flight' });
+  await waitFor(() => fake.active === 4, { message: 'all four in flight' });
 
   await page.evaluate(() => document.dispatchEvent(new CustomEvent('yt-navigate-start', { bubbles: true })));
-  await waitFor(() => failed.length === 2, { message: 'aborted' });
+  await waitFor(() => failed.length === 4, { message: 'aborted' });
 
   fake.delay = 30;
   await page.evaluate((h) => {
@@ -211,8 +260,8 @@ test('falls back once if YouTube rejects the field mask', async (t) => {
   await page.goto('https://www.youtube.com/');
   await waitFor(async () => (await hiddenIds(page)).length === 3, { message: 'hidden without mask' });
   const masked = fake.requests.filter((r) => r.headers['x-goog-fieldmask']).length;
-  assert.ok(masked <= 2, `mask tried only by the first in-flight probes (${masked})`);
-  assert.ok(fake.requests.length <= 6 + 2);
+  assert.ok(masked <= 6, `mask tried only by the first in-flight probes (${masked})`);
+  assert.ok(fake.requests.length <= 6 + 6);
 });
 
 test('falls back if the field mask strips everything', async (t) => {
@@ -220,7 +269,7 @@ test('falls back if the field mask strips everything', async (t) => {
   const { fake, page } = await setup(t, { items }, { configure: (f) => { f.emptyMask = true; } });
   await page.goto('https://www.youtube.com/');
   await waitFor(async () => (await hiddenIds(page)).length === 3, { message: 'hidden without mask' });
-  assert.ok(fake.requests.filter((r) => r.headers['x-goog-fieldmask']).length <= 2);
+  assert.ok(fake.requests.filter((r) => r.headers['x-goog-fieldmask']).length <= 6);
 });
 
 test('backs off on server errors instead of hammering', async (t) => {
@@ -231,8 +280,9 @@ test('backs off on server errors instead of hammering', async (t) => {
   });
   await page.goto('https://www.youtube.com/');
   await sleep(3000);
-  assert.ok(fake.requests.length <= 3, `${fake.requests.length} requests for 20 visible videos`);
+  assert.ok(fake.requests.length <= 7, `${fake.requests.length} requests for 20 visible videos`);
   assert.deepEqual(await hiddenIds(page), []);
+  assert.equal(await waiting(page), 0, 'fails open: nothing is left blank');
 });
 
 test('backs off when YouTube refuses anonymous checks (bot check)', async (t) => {
@@ -240,8 +290,61 @@ test('backs off when YouTube refuses anonymous checks (bot check)', async (t) =>
   const { fake, page } = await setup(t, { items }, { viewport: { width: 1280, height: 3000 } });
   await page.goto('https://www.youtube.com/');
   await sleep(3000);
-  assert.ok(fake.requests.length <= 7, `${fake.requests.length} requests for 20 visible videos`);
+  assert.ok(fake.requests.length <= 11, `${fake.requests.length} requests for 20 visible videos`);
   assert.deepEqual(await hiddenIds(page), []);
+  assert.equal(await waiting(page), 0, 'fails open: nothing is left blank');
+});
+
+test('an unjudged video keeps its slot but stays invisible until it is known to be clean', async (t) => {
+  const { fake, page } = await setup(t, { items: [['search', C(1)], ['search', P(2)], ['search', C(3)]] },
+    { configure: (f) => { f.delay = 800; } });
+  await page.goto('https://www.youtube.com/');
+  await waitFor(() => fake.active > 0, { message: 'checks in flight' });
+  const during = await page.evaluate(() => [...document.querySelectorAll('ytd-video-renderer')].map((el) => ({
+    id: el.getAttribute('data-spb-vid'), vis: getComputedStyle(el).visibility, h: el.getBoundingClientRect().height,
+  })));
+  for (const d of during) {
+    assert.equal(d.vis, 'hidden', `${d.id} invisible while unjudged`);
+    assert.ok(d.h > 0, `${d.id} keeps its slot (no jump when it appears)`);
+  }
+  await waitFor(async () => (await waiting(page)) === 0, { message: 'all judged' });
+  assert.deepEqual(await hiddenIds(page), [P(2)]);
+  const after = await page.evaluate(() => [...document.querySelectorAll('ytd-video-renderer:not([data-spb-paid])')].map((el) => getComputedStyle(el).visibility));
+  assert.deepEqual(after, ['visible', 'visible']);
+  assert.deepEqual(await flashes(page), []);
+});
+
+test('home grid: rows before a Shorts shelf stay full when a video is hidden', async (t) => {
+  const kids = [['rich', C(1)], ['rich', P(2)], ['rich', C(3)], ['shelf'], ['rich', C(4)], ['rich', C(5)], ['rich', P(6)],
+    ['rich', C(7)], ['shelf'], ['rich', C(8)], ['rich', C(9)], ['rich', C(10)]];
+  const { page } = await setup(t, { app: homeGrid(kids) }, { viewport: { width: 1200, height: 3000 } });
+  await page.goto('https://www.youtube.com/');
+  await waitFor(async () => (await hiddenIds(page)).length === 2, { message: 'hidden' });
+
+  // Visible videos grouped by the row they are painted in, plus shelf positions.
+  const layout = () => page.evaluate(() => {
+    const rows = new Map();
+    const shelves = [...document.querySelectorAll('ytd-rich-section-renderer')].map((s) => s.getBoundingClientRect().top);
+    for (const el of document.querySelectorAll('ytd-rich-item-renderer')) {
+      if (getComputedStyle(el).display === 'none') continue;
+      const top = Math.round(el.getBoundingClientRect().top);
+      const id = el.querySelector('a[href^="/watch"]').getAttribute('href').match(/v=([\w-]{11})/)[1];
+      rows.set(top, [...(rows.get(top) || []), id]);
+    }
+    return { rows: [...rows.entries()].sort((a, b) => a[0] - b[0]).map(([, ids]) => ids), shelves };
+  });
+  const { rows } = await layout();
+  // Before: [C1 P2 C3] shelf [C4 C5 P6] [C7] shelf [C8 C9 C10]
+  // After hiding P2 and P6, rows before each shelf are refilled from after it.
+  assert.deepEqual(rows, [[C(1), C(3), C(4)], [C(5), C(7), C(8)], [C(9), C(10)]]);
+
+  // Toggle off: original order, nothing reordered.
+  await page.evaluate(() => document.documentElement.removeAttribute('data-spb-on'));
+  const popup = await page.context().newPage();
+  await popup.goto(`chrome-extension://${extensionId()}/popup/popup.html`);
+  await popup.click('#toggle');
+  await waitFor(() => page.evaluate(() => ![...document.querySelectorAll('#contents > *')].some((e) => e.style.order)), { message: 'orders cleared' });
+  assert.deepEqual((await layout()).rows, [[C(1), P(2), C(3)], [C(4), C(5), P(6)], [C(7)], [C(8), C(9), C(10)]]);
 });
 
 test('DOM work stays cheap on a huge feed', async (t) => {

@@ -1,12 +1,18 @@
 // Hides YouTube videos that carry the "Includes paid promotion" disclosure.
 //
-// Cost model (see README):
+// UX:
+//  - A video is never shown before it is known to be clean: until its check
+//    returns it keeps its slot but is invisible ([data-spb-wait]), so a paid
+//    video never appears and then vanishes.
+//  - In the home grid, slots freed by hidden videos are refilled from after
+//    the next shelf (CSS `order` only), so rows stay full.
+//  - If a video cannot be checked, it is shown (fail open).
+// Cost:
 //  - Zero work and zero requests while the toggle is off.
-//  - No requests until the page (and on /watch, the main video) has loaded.
-//  - Only videos that are on / near screen are checked, at most 2 at a time,
-//    with a low-priority, anonymous, field-masked request (~hundreds of bytes).
-//  - Every answer is cached (paid: 90 days, not paid: 14 days), so a video is
-//    checked once, not once per page view.
+//  - Only videos on / near screen are checked: anonymous, field-masked,
+//    low-priority requests of <= 450 bytes, at most 6 at a time.
+//  - On a watch page nothing is sent until the main video can play.
+//  - Every answer is cached (paid: 90 days, not paid: 14 days).
 (() => {
   'use strict';
 
@@ -16,7 +22,7 @@
   const OUTER = 'ytd-rich-item-renderer,ytd-video-renderer,ytd-compact-video-renderer,ytd-grid-video-renderer';
   const ITEMS = OUTER + ',yt-lockup-view-model';
   const LINK = 'a[href*="watch?v="]';
-  const MAX_INFLIGHT = 2;
+  const MAX_INFLIGHT = 6;
   const KEY = 'v:';
   const CACHE_SOFT_LIMIT = 5000;
 
@@ -26,6 +32,7 @@
   const inflight = new Map(); // videoId -> AbortController
   const visible = new Set(); // unjudged item elements in / near the viewport
   const dirty = new Set(); //   item elements to (re)examine on next frame
+  const grids = new Set(); //   rich-grid #contents elements to re-flow on next frame
 
   let enabled = false;
   let gateOpen = false;
@@ -55,8 +62,9 @@
         if (n.firstElementChild) for (const it of n.querySelectorAll(ITEMS)) dirty.add(it);
       }
     }
-    // rAF: runs before the next paint, so cached paid videos never flash.
-    if (dirty.size && !raf) raf = requestAnimationFrame(flush);
+    // Judge right away: mutation callbacks always run before the next paint,
+    // so nothing unjudged is ever painted (a rAF can be a frame late).
+    if (dirty.size) flush();
   });
 
   const io = new IntersectionObserver((entries) => {
@@ -74,10 +82,16 @@
     pump();
   }, { rootMargin: '600px 0px' });
 
+  function schedule() {
+    if (!raf) raf = requestAnimationFrame(flush);
+  }
+
   function flush() {
-    raf = 0;
+    if (raf) { cancelAnimationFrame(raf); raf = 0; }
     for (const el of dirty) examine(el);
     dirty.clear();
+    for (const c of grids) reflow(c);
+    grids.clear();
   }
 
   function examine(el) {
@@ -93,23 +107,85 @@
     io.unobserve(item);
     visible.delete(item);
     item.removeAttribute('data-spb-paid');
+    item.removeAttribute('data-spb-wait');
+    markGrid(item);
     if (!id) {
       item.removeAttribute('data-spb-vid');
       return;
     }
     item.setAttribute('data-spb-vid', id);
     const paid = known(id);
-    if (paid === true) item.setAttribute('data-spb-paid', '');
-    else if (paid === undefined && !skip.has(id)) io.observe(item);
+    if (paid === true) {
+      item.setAttribute('data-spb-paid', '');
+    } else if (paid === undefined && !skip.has(id)) {
+      // Keep the slot but show nothing until judged (unless checks are paused).
+      if (Date.now() >= backoffUntil) item.setAttribute('data-spb-wait', '');
+      io.observe(item);
+    }
   }
 
+  // Final state for every element showing this video (paid: hidden, else shown).
   function apply(id) {
     const paid = known(id) === true;
     for (const el of document.querySelectorAll(`[data-spb-vid="${id}"]`)) {
       if (paid) el.setAttribute('data-spb-paid', '');
       else el.removeAttribute('data-spb-paid');
+      el.removeAttribute('data-spb-wait');
       io.unobserve(el);
       visible.delete(el);
+      markGrid(el);
+    }
+    schedule();
+  }
+
+  // Fail open: show everything still waiting (checks are unavailable for now).
+  // Elements stay observed, so they are checked again once checks resume.
+  function revealWaiting() {
+    for (const el of document.querySelectorAll('[data-spb-wait]')) el.removeAttribute('data-spb-wait');
+  }
+
+  // ---------- home grid: keep rows full ----------
+  // The rich grid is a wrapping flex box of items with full-width shelves
+  // (Shorts etc.) in between. Items cannot flow past a shelf, so hiding one
+  // leaves a hole at the end of the row before it. Pull the next items from
+  // after the shelf into that row with CSS `order`; the DOM is untouched.
+
+  function markGrid(item) {
+    const c = item.parentElement;
+    if (c && c.id === 'contents' && c.parentElement?.localName === 'ytd-rich-grid-renderer') grids.add(c);
+  }
+
+  function reflow(c) {
+    const kids = [...c.children];
+    if (!enabled || !c.isConnected || !kids.some((k) => k.hasAttribute('data-spb-paid'))) {
+      if (c.hasAttribute('data-spb-reflow')) {
+        c.removeAttribute('data-spb-reflow');
+        for (const k of kids) k.style.removeProperty('order');
+      }
+      return;
+    }
+    const perRow = parseInt(getComputedStyle(c.parentElement).getPropertyValue('--ytd-rich-grid-items-per-row'), 10);
+    if (!(perRow > 1)) return;
+    c.setAttribute('data-spb-reflow', '');
+    const isItem = (el) => el.localName === 'ytd-rich-item-renderer';
+    const pulled = new Set();
+    let inRow = 0; // shown items since the last shelf
+    for (let i = 0; i < kids.length; i++) {
+      const el = kids[i];
+      if (pulled.has(el)) continue;
+      el.style.order = String(i * 4);
+      if (isItem(el)) {
+        if (!el.hasAttribute('data-spb-paid')) inRow++;
+        continue;
+      }
+      let need = inRow % perRow ? perRow - (inRow % perRow) : 0;
+      for (let j = i + 1; j < kids.length && need && isItem(kids[j]); j++) {
+        if (kids[j].hasAttribute('data-spb-paid')) continue;
+        kids[j].style.order = String(i * 4 - 2); // just before the shelf
+        pulled.add(kids[j]);
+        need--;
+      }
+      inRow = 0;
     }
   }
 
@@ -158,7 +234,7 @@
       apply(id);
     } else if (result === 'unknown') {
       skip.add(id);
-      apply(id);
+      apply(id); // cannot be judged: show it
       if (++unknownStreak >= 5) backoff(); // looks like a bot check: stop asking
     } else {
       backoff();
@@ -191,6 +267,7 @@
     backoffMs = Math.min(Math.max(backoffMs * 2, 30e3), 15 * 60e3);
     backoffUntil = Date.now() + backoffMs;
     unknownStreak = 0;
+    revealWaiting();
     setTimeout(resume, backoffMs);
   }
 
@@ -210,11 +287,12 @@
     return cfg || {};
   }
 
-  // Wait until YouTube's own loading is done, so probes never compete with it.
+  // Start once the page's InnerTube settings are readable (DOM ready); on a
+  // watch page also wait for the main video, so probes never compete with it.
   function openGate() {
     const seq = ++gateSeq;
     gateOpen = false;
-    waitLoad()
+    waitDomReady()
       .then(waitMainVideo)
       .then(() => {
         if (seq !== gateSeq || !enabled) return;
@@ -231,12 +309,9 @@
     inflight.clear();
   }
 
-  function waitLoad() {
-    if (document.readyState === 'complete') return Promise.resolve();
-    return new Promise((res) => {
-      const t = setTimeout(res, 8000);
-      addEventListener('load', () => { clearTimeout(t); res(); }, { once: true });
-    });
+  function waitDomReady() {
+    if (document.readyState !== 'loading') return Promise.resolve();
+    return new Promise((res) => document.addEventListener('DOMContentLoaded', () => res(), { once: true }));
   }
 
   function waitMainVideo() {
@@ -250,7 +325,7 @@
         res();
       };
       const on = (e) => { if (e.target.matches?.('video.html5-main-video')) done(); };
-      const t = setTimeout(done, 4000);
+      const t = setTimeout(done, 2000);
       document.addEventListener('canplay', on, true);
     });
   }
@@ -306,7 +381,11 @@
       for (const el of document.querySelectorAll('[data-spb-vid]')) {
         el.removeAttribute('data-spb-vid');
         el.removeAttribute('data-spb-paid');
+        el.removeAttribute('data-spb-wait');
+        markGrid(el);
       }
+      for (const c of grids) reflow(c);
+      grids.clear();
     }
   }
 

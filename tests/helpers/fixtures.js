@@ -53,7 +53,19 @@ const T = {
   ad: (id) => `<ytd-rich-item-renderer><ytd-ad-slot-renderer><a href="https://www.googleadservices.com/pagead/aclk?sa=L&watch?v=${id}"></a></ytd-ad-slot-renderer></ytd-rich-item-renderer>`,
 };
 
-function page({ items = [], video = false, slowImage = false, extraHead = '' } = {}) {
+// Home feed: <ytd-rich-grid-renderer><div id="contents"> is a wrapping flex box
+// with N items per row and full-width shelves (ytd-rich-section-renderer).
+function homeGrid(children, perRow = 3) {
+  return `<style>
+    ytd-rich-grid-renderer { display: block; --ytd-rich-grid-items-per-row: ${perRow}; }
+    ytd-rich-grid-renderer > #contents { display: flex; flex-wrap: wrap; }
+    ytd-rich-grid-renderer > #contents > ytd-rich-item-renderer { box-sizing: border-box; width: calc(100% / ${perRow}); height: 200px; }
+    ytd-rich-section-renderer { display: block; width: 100%; height: 150px; background: #eee; }
+  </style><ytd-rich-grid-renderer><div id="contents">${children.map(([t, id]) =>
+    t === 'shelf' ? '<ytd-rich-section-renderer>Shorts</ytd-rich-section-renderer>' : T[t](id)).join('')}</div></ytd-rich-grid-renderer>`;
+}
+
+function page({ items = [], video = false, slowImage = false, extraHead = '', app = null } = {}) {
   return `<!doctype html><html><head><meta charset="utf-8">
 <script>window.ytcfg = { d: { INNERTUBE_CONTEXT: { client: { hl: 'ja', gl: 'JP', visitorData: 'VISITOR123' } } }, get(k) { return this.d[k]; } };</script>
 <style>
@@ -62,10 +74,10 @@ function page({ items = [], video = false, slowImage = false, extraHead = '' } =
     display: block; height: 220px; border-bottom: 1px solid #ccc;
   }
 </style>${extraHead}</head><body>
-<ytd-app><div id="contents">${items.map(([t, id]) => T[t](id)).join('\n')}</div></ytd-app>
+<ytd-app>${app ?? `<div id="contents">${items.map(([t, id]) => T[t](id)).join('\n')}</div>`}</ytd-app>
 ${video ? '<video class="html5-main-video"></video>' : ''}
 ${slowImage ? '<img src="/slow.png">' : ''}
 </body></html>`;
 }
 
-module.exports = { vid, playerResponse, T, page, PAID_OVERLAY };
+module.exports = { vid, playerResponse, T, page, homeGrid, PAID_OVERLAY };
